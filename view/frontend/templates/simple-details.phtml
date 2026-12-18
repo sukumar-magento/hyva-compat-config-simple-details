@@ -1,0 +1,557 @@
+<?php
+/**
+ * Copyright © Mage2Expert. All rights reserved.
+ */
+
+/**
+ * Hyvä version of js/simple-details.js and its configurable/swatch mixins.
+ *
+ * Reads the "m2eSimpleDetails" data that the base module adds to the configurable product JSON config
+ * (through Hyvä's configurable options component) and updates the Hyvä product page when an option is chosen.
+ *
+ * @var \Magento\Framework\View\Element\Template $block
+ * @var \Hyva\Theme\ViewModel\HyvaCsp $hyvaCsp
+ */
+?>
+<script>
+    (() => {
+        'use strict';
+
+        const selectors = {
+            name: '.product-info-main .page-title, h1.page-title',
+            sku: '.product-info-main .attribute-sku .product-detail-value',
+            shortDescription: '.product-info-main .product-description',
+            description: '#description',
+            descriptionValue: '#description .prose',
+            stock: '.product-info-main p.stock',
+            attributeTable: '#product-attributes table',
+            customAttribute: '[data-m2e-simple-attribute]',
+            options: '[x-data="initConfigurableSwatchProductOptions"], [x-data="initConfigurableDropdownOptions"]'
+        };
+
+        const slugify = (label) => String(label || '').toLowerCase().trim()
+            .replace(/[^a-z0-9À-￿]+/g, '-')
+            .replace(/^-+|-+$/g, '');
+
+        const decode = (value) => {
+            try {
+                return decodeURIComponent(String(value).replace(/\+/g, ' '));
+            } catch (e) {
+                return String(value);
+            }
+        };
+
+        const trim = (text) => String(text || '').replace(/\s+/g, ' ').trim();
+
+        let instance = null;
+
+        /**
+         * Gallery, following the base module's "Image Mode" instead of the theme's gallery switch strategy:
+         * "Replace" shows only the simple product's images; "Prepend" shows them followed by the configurable
+         * product's images; "Update Images" off keeps the configurable product's images. Registered before
+         * Alpine starts, so it runs before the Hyvä gallery's own listener.
+         */
+        window.addEventListener('update-gallery', (event) => {
+            if (!instance || event.m2eSimpleDetails) {
+                return;
+            }
+            if (!instance.config.fields.images) {
+                event.stopImmediatePropagation();
+                return;
+            }
+            const gallery = document.getElementById('gallery');
+            const data = gallery && window.Alpine && gallery._x_dataStack ? Alpine.$data(gallery) : null;
+            if (!data) {
+                return;
+            }
+            data.replaceOnReceive = true;
+            if (instance.config.imageMode === 'prepend') {
+                const parentImages = Array.isArray(data.initImages) ? data.initImages : [];
+                const childImages = Array.isArray(event.detail) ? event.detail : [];
+                const known = new Set(childImages.map((image) => image.img));
+                const copy = new CustomEvent('update-gallery', {
+                    detail: childImages.concat(parentImages.filter((image) => !known.has(image.img)))
+                });
+
+                event.stopImmediatePropagation();
+                copy.m2eSimpleDetails = true;
+                window.dispatchEvent(copy);
+            }
+        });
+        window.addEventListener('reset-gallery', (event) => {
+            if (instance && !instance.config.fields.images) {
+                event.stopImmediatePropagation();
+            }
+        });
+
+        class SimpleDetails {
+            constructor(config, spConfig, component) {
+                this.config = config;
+                this.spConfig = spConfig;
+                this.component = component;
+                this.attributes = Object.values(spConfig.attributes || {})
+                    .sort((a, b) => (parseInt(a.position, 10) || 0) - (parseInt(b.position, 10) || 0));
+                this.currentChild = null;
+                this.urlChanged = false;
+                this.baseUrl = window.location.pathname + window.location.search;
+                this.capture();
+            }
+
+            // Remember the configurable product's values so they can be restored
+            capture() {
+                const nameElements = [...document.querySelectorAll(selectors.name)];
+                const sku = document.querySelector(selectors.sku);
+
+                this.nameElements = nameElements;
+                this.skuElement = sku;
+                this.parent = {
+                    name: nameElements.length ? trim(nameElements[0].textContent) : '',
+                    sku: sku ? trim(sku.textContent) : '',
+                    title: document.title,
+                    meta: {},
+                    rows: {},
+                    custom: []
+                };
+
+                this.short = document.querySelector(selectors.shortDescription);
+                if (!this.short && this.config.fields.short_description) {
+                    this.short = document.createElement('div');
+                    this.short.className = 'my-4 leading-relaxed product-description prose';
+                    this.short.dataset.m2eSimpleAdded = '1';
+                    this.short.hidden = true;
+                    const anchor = document.querySelector('.product-info-main .page-title');
+                    if (anchor) {
+                        anchor.after(this.short);
+                    }
+                }
+                this.parent.shortDescription = this.short ? this.short.innerHTML : '';
+                this.parent.shortVisible = !!this.short && !this.short.dataset.m2eSimpleAdded;
+
+                this.description = document.querySelector(selectors.description);
+                this.descriptionValue = document.querySelector(selectors.descriptionValue);
+                this.parent.description = this.descriptionValue ? this.descriptionValue.innerHTML : '';
+
+                Object.entries({
+                    description: 'meta[name="description"]',
+                    keywords: 'meta[name="keywords"]',
+                    ogTitle: 'meta[property="og:title"]',
+                    ogDescription: 'meta[property="og:description"]',
+                    ogUrl: 'meta[property="og:url"]'
+                }).forEach(([key, selector]) => {
+                    const meta = document.querySelector(selector);
+                    this.parent.meta[key] = meta ? meta.getAttribute('content') : null;
+                });
+
+                this.table = document.querySelector(selectors.attributeTable);
+                if (this.table) {
+                    this.table.querySelectorAll('tbody tr').forEach((row) => {
+                        const th = row.querySelector('th');
+                        const td = row.querySelector('td');
+                        if (th && td) {
+                            this.parent.rows[trim(th.textContent)] = {row, html: td.innerHTML};
+                        }
+                    });
+                }
+
+                // Hyvä also lists attributes in the product info card (rows with an "attribute-<code>" class)
+                this.parent.details = {};
+                (this.config.attributes || []).forEach((attribute) => {
+                    const value = document.querySelector(
+                        '.product-info-main .attribute-' + attribute.code + ' .product-detail-value'
+                    );
+                    if (value) {
+                        this.parent.details[attribute.code] = {row: value.parentElement, value, html: value.innerHTML};
+                    }
+                });
+
+                document.querySelectorAll(selectors.customAttribute).forEach((el) => {
+                    this.parent.custom.push({el, html: el.innerHTML});
+                });
+
+                this.qty = document.createElement('p');
+                this.qty.className = 'm2e-simple-qty';
+                this.qty.dataset.role = 'm2e-simple-qty';
+                this.qty.setAttribute('aria-live', 'polite');
+                this.qty.style.fontWeight = '600';
+                this.qty.hidden = true;
+                const stock = document.querySelector(selectors.stock);
+                if (stock) {
+                    // Next to "In stock", in the row Hyvä uses for the stock status and "Only X left"
+                    const row = stock.closest('.inline-flex') || stock.parentElement;
+                    row.appendChild(this.qty);
+                } else {
+                    const price = document.querySelector('.product-info-main .price-box');
+                    if (price) {
+                        price.after(this.qty);
+                    }
+                }
+            }
+
+            // Simple product id for a complete selection, or null
+            resolveChild(selection) {
+                const index = this.spConfig.index || {};
+                const attributeIds = this.attributes.map((attribute) => String(attribute.id));
+
+                if (attributeIds.some((id) => !selection[id])) {
+                    return null;
+                }
+
+                return Object.keys(index).find((productId) => attributeIds.every(
+                    (id) => String(index[productId][id]) === String(selection[id])
+                )) || null;
+            }
+
+            // Options to select on page load: from the URL, else the first available product
+            getInitialSelection() {
+                let selection = this.config.url.preselect ? this.parseHash() : {};
+
+                if (!Object.keys(selection).length && this.config.preselectFirst) {
+                    selection = this.firstAvailable();
+                }
+
+                return selection;
+            }
+
+            // Read #color=blue&size=m (codes or ids, labels or option ids)
+            parseHash() {
+                const hash = window.location.hash.replace(/^#/, '');
+                const selection = {};
+
+                if (!hash) {
+                    return selection;
+                }
+                hash.split('&').forEach((pair) => {
+                    const parts = pair.split('=');
+                    const key = decode(parts[0] || '');
+                    const value = decode(parts.slice(1).join('='));
+                    const attribute = this.attributes.find((item) => item.code === key || String(item.id) === key);
+
+                    if (!attribute || value === '') {
+                        return;
+                    }
+                    const option = attribute.options.find((item) => String(item.id) === value)
+                        || attribute.options.find(
+                            (item) => slugify(item.initialLabel || item.label) === slugify(value)
+                        );
+
+                    if (option && option.products && option.products.length) {
+                        selection[String(attribute.id)] = String(option.id);
+                    }
+                });
+
+                return selection;
+            }
+
+            // Selection of the first simple product, following the option order
+            firstAvailable() {
+                const selection = {};
+                let candidates = Object.keys(this.spConfig.index || {});
+
+                this.attributes.forEach((attribute) => {
+                    const option = attribute.options.find((item) => (item.products || [])
+                        .map(String).some((id) => candidates.includes(id)));
+
+                    if (option) {
+                        selection[String(attribute.id)] = String(option.id);
+                        const products = option.products.map(String);
+                        candidates = candidates.filter((id) => products.includes(id));
+                    }
+                });
+
+                return selection;
+            }
+
+            // Show the selected simple product's details, or the configurable product's when none
+            update(selection) {
+                const childId = this.resolveChild(selection || {});
+                const child = childId ? this.config.children[childId] : null;
+
+                this.currentChild = child ? childId : null;
+                this.updateText(child);
+                this.updateDescriptions(child);
+                this.updateMeta(child);
+                this.updateAttributes(child);
+                this.updateQty(child);
+                this.updateUrl(selection || {}, child);
+
+                window.dispatchEvent(new CustomEvent('m2e-simple-details-updated', {
+                    detail: {productId: this.currentChild, details: child}
+                }));
+            }
+
+            // Child value, the parent's value, or empty according to "Use Configurable Value"
+            pick(child, key, parentValue) {
+                if (!child) {
+                    return parentValue;
+                }
+                if (child[key] !== undefined && child[key] !== null && String(child[key]) !== '') {
+                    return child[key];
+                }
+
+                return this.config.parentFallback ? parentValue : '';
+            }
+
+            updateText(child) {
+                if (this.config.fields.name) {
+                    const name = this.pick(child, 'name', this.parent.name);
+                    this.nameElements.forEach((el) => { el.textContent = name; });
+                }
+                if (this.config.fields.sku && this.skuElement) {
+                    this.skuElement.textContent = this.pick(child, 'sku', this.parent.sku);
+                }
+            }
+
+            updateDescriptions(child) {
+                if (this.config.fields.short_description && this.short) {
+                    const html = this.pick(child, 'short_description', this.parent.shortDescription);
+                    this.short.innerHTML = html;
+                    this.short.hidden = !(html && (child !== null || this.parent.shortVisible));
+                }
+                if (this.config.fields.description && this.descriptionValue) {
+                    const html = this.pick(child, 'description', this.parent.description);
+                    this.descriptionValue.innerHTML = html;
+                    this.description.hidden = !html;
+                }
+            }
+
+            updateMeta(child) {
+                if (!this.config.fields.meta) {
+                    return;
+                }
+                const title = this.pick(child, 'meta_title', this.parent.title) || this.parent.title;
+                const description = this.pick(child, 'meta_description', this.parent.meta.description);
+
+                document.title = title;
+                this.setMeta('meta[name="description"]', 'name', 'description', description);
+                this.setMeta('meta[name="keywords"]', 'name', 'keywords',
+                    this.pick(child, 'meta_keyword', this.parent.meta.keywords));
+                this.setMeta('meta[property="og:title"]', 'property', 'og:title',
+                    child ? title : this.parent.meta.ogTitle, true);
+                this.setMeta('meta[property="og:description"]', 'property', 'og:description',
+                    child ? description : this.parent.meta.ogDescription, true);
+            }
+
+            setMeta(selector, attr, name, value, existingOnly) {
+                let meta = document.querySelector(selector);
+
+                if (!meta) {
+                    if (existingOnly || !value) {
+                        return;
+                    }
+                    meta = document.createElement('meta');
+                    meta.setAttribute(attr, name);
+                    document.head.appendChild(meta);
+                }
+                meta.setAttribute('content', value || '');
+            }
+
+            updateAttributes(child) {
+                const tbody = this.table ? this.table.querySelector('tbody') : null;
+                const values = child && child.attributes ? child.attributes : null;
+
+                if (tbody) {
+                    tbody.querySelectorAll('tr[data-m2e-simple-added]').forEach((row) => row.remove());
+                }
+
+                (this.config.attributes || []).forEach((attribute) => {
+                    const parentRow = this.parent.rows[trim(attribute.label)];
+                    const html = values ? values[attribute.code] || '' : null;
+
+                    if (parentRow) {
+                        const td = parentRow.row.querySelector('td');
+                        if (html === null || (html === '' && this.config.parentFallback)) {
+                            parentRow.row.hidden = false;
+                            td.innerHTML = parentRow.html;
+                        } else if (html === '') {
+                            parentRow.row.hidden = true;
+                        } else {
+                            parentRow.row.hidden = false;
+                            td.innerHTML = html;
+                        }
+                    } else if (html && tbody) {
+                        // Same markup and classes as the rows of Hyvä's "More Information" table
+                        const sample = tbody.querySelector('tr');
+                        const row = document.createElement('tr');
+                        const th = document.createElement('th');
+                        const td = document.createElement('td');
+                        row.dataset.m2eSimpleAdded = '1';
+                        th.scope = 'row';
+                        th.className = sample && sample.querySelector('th') ? sample.querySelector('th').className : '';
+                        td.className = sample && sample.querySelector('td') ? sample.querySelector('td').className : '';
+                        th.textContent = attribute.label;
+                        td.dataset.th = attribute.label;
+                        td.innerHTML = html;
+                        row.append(th, td);
+                        tbody.appendChild(row);
+                    }
+                });
+
+                Object.entries(this.parent.details).forEach(([code, item]) => {
+                    const html = values ? values[code] || '' : null;
+                    if (html === null || (html === '' && this.config.parentFallback)) {
+                        item.row.hidden = false;
+                        item.value.innerHTML = item.html;
+                    } else if (html === '') {
+                        item.row.hidden = true;
+                    } else {
+                        item.row.hidden = false;
+                        item.value.innerHTML = html;
+                    }
+                });
+
+                this.parent.custom.forEach((item) => {
+                    const code = item.el.getAttribute('data-m2e-simple-attribute');
+                    const html = values && values[code] !== undefined ? values[code] : null;
+                    item.el.innerHTML = html === null || (html === '' && this.config.parentFallback) ? item.html : html;
+                });
+            }
+
+            updateQty(child) {
+                const qty = child ? child.qty : null;
+                const threshold = this.config.qty.threshold;
+                const show = this.config.qty.show && qty !== null && qty !== undefined && qty > 0
+                    && (threshold === null || qty < threshold);
+
+                if (show) {
+                    this.qty.textContent = this.config.qty.label.replace('%1', String(Math.round(qty * 10000) / 10000));
+                }
+                this.qty.hidden = !show;
+            }
+
+            updateUrl(selection, child) {
+                const mode = this.config.url.mode;
+                let url;
+
+                if (mode === 'none' || !window.history || !window.history.replaceState
+                    || document.body.classList.contains('checkout-cart-configure')) {
+                    return;
+                }
+
+                if (mode === 'child' && child && child.url && this.sameOrigin(child.url)) {
+                    url = child.url;
+                } else {
+                    const parts = [];
+                    this.attributes.forEach((attribute) => {
+                        const optionId = selection[String(attribute.id)];
+                        const option = optionId
+                            ? attribute.options.find((item) => String(item.id) === String(optionId))
+                            : null;
+
+                        if (option) {
+                            let slug = slugify(option.initialLabel || option.label);
+                            if (!slug || attribute.options.filter(
+                                (item) => slugify(item.initialLabel || item.label) === slug
+                            ).length > 1) {
+                                slug = String(option.id);
+                            }
+                            parts.push(encodeURIComponent(attribute.code) + '=' + encodeURIComponent(slug));
+                        }
+                    });
+
+                    if (!parts.length && !this.urlChanged) {
+                        return;
+                    }
+                    url = this.baseUrl + (parts.length ? '#' + parts.join('&') : '');
+                }
+
+                if (url !== window.location.pathname + window.location.search + window.location.hash
+                    && url !== window.location.href) {
+                    window.history.replaceState(window.history.state, '', url);
+                    this.urlChanged = true;
+                }
+
+                if (this.config.fields.meta) {
+                    this.setMeta('meta[property="og:url"]', 'property', 'og:url',
+                        this.urlChanged ? window.location.href : this.parent.meta.ogUrl, true);
+                }
+            }
+
+            sameOrigin(url) {
+                const link = document.createElement('a');
+                link.href = url;
+
+                return link.protocol + '//' + link.host === window.location.protocol + '//' + window.location.host;
+            }
+        }
+
+        const start = () => {
+            const root = document.querySelector(selectors.options);
+            const component = root && window.Alpine && root._x_dataStack ? Alpine.$data(root) : null;
+            const spConfig = component && component.optionConfig;
+
+            if (instance || !spConfig) {
+                return !!instance || !!spConfig;
+            }
+            if (!spConfig.m2eSimpleDetails || !spConfig.m2eSimpleDetails.children) {
+                return true;
+            }
+            instance = new SimpleDetails(spConfig.m2eSimpleDetails, spConfig, component);
+
+            // After Hyvä's own preselection (default values, ?code=id, #id=id)
+            setTimeout(() => {
+                const selected = Object.assign({}, component.selectedValues || {});
+                if (instance.resolveChild(selected)) {
+                    instance.update(selected);
+                    return;
+                }
+                const selection = instance.getInitialSelection();
+                instance.attributes.forEach((attribute) => {
+                    const value = selection[String(attribute.id)];
+                    if (value && String(selected[String(attribute.id)] || '') !== value) {
+                        component.changeOption(String(attribute.id), value);
+                    }
+                });
+                if (typeof component.applyCheckedState === 'function') {
+                    component.applyCheckedState();
+                }
+                instance.update(Object.assign({}, component.selectedValues || {}));
+            }, 0);
+
+            return true;
+        };
+
+        window.addEventListener('configurable-selection-changed', (event) => {
+            if (!instance) {
+                start();
+            }
+            if (instance && event.detail
+                && String(event.detail.productId) === String(instance.component.productId)) {
+                instance.update(Object.assign({}, event.detail.selectedValues || {}));
+            }
+        });
+
+        // Hyvä defers the options component until it scrolls into view (x-defer="intersect").
+        // A selection in the URL hash must show at once, so start that component eagerly.
+        const optionsRoot = document.querySelector(selectors.options);
+        if (optionsRoot && optionsRoot.hasAttribute('x-defer') && /=/.test(window.location.hash)) {
+            optionsRoot.setAttribute('x-defer', 'eager');
+        }
+
+        // Start when the (possibly deferred) options component is initialised
+        const tryStart = (attempt) => {
+            if (start()) {
+                return;
+            }
+            if (attempt < 50) {
+                setTimeout(() => tryStart(attempt + 1), 100);
+                return;
+            }
+            const root = document.querySelector(selectors.options);
+            if (root && root.hasAttribute('x-ignore')) {
+                const observer = new MutationObserver(() => {
+                    if (!root.hasAttribute('x-ignore')) {
+                        observer.disconnect();
+                        setTimeout(() => tryStart(0), 0);
+                    }
+                });
+                observer.observe(root, {attributes: true, attributeFilter: ['x-ignore']});
+            }
+        };
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', () => tryStart(0), {once: true});
+        } else {
+            tryStart(0);
+        }
+    })();
+</script>
+<?php $hyvaCsp->registerInlineScript() ?>
